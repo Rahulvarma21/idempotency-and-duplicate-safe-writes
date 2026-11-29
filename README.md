@@ -1,166 +1,164 @@
-# Idempotency and Duplicate-Safe Writes
+const crypto = require('crypto');
+const { db } = require('./db');
 
-Build duplicate-safe `POST /incidents` endpoint that returns one durable result when same logical request arrives more than once.
+const OPERATION = 'POST:/incidents';
+const VALID_SEVERITIES = new Set(['P1', 'P2', 'P3', 'P4']);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-## Why This Repository Exists
+/**
+ * Recursively canonicalizes a JSON-serializable value by sorting object keys
+ * lexicographically and omitting undefined properties while preserving array order.
+ */
+function canonicalize(value) {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalize);
+  }
+  const sorted = {};
+  for (const key of Object.keys(value).sort()) {
+    if (value[key] !== undefined) {
+      sorted[key] = canonicalize(value[key]);
+    }
+  }
+  return sorted;
+}
 
-Current starter inserts incident on every request. It has no idempotency record, duplicate claim, stored replay result, or durable paging job. Supplied tests describe required contract.
+/**
+ * Computes a deterministic SHA-256 hex digest of a request payload.
+ */
+function hashRequest(payload) {
+  const canonicalJson = JSON.stringify(canonicalize(payload ?? null));
+  return crypto.createHash('sha256').update(canonicalJson).digest('hex');
+}
 
-## Repository Structure
+/**
+ * Validates the incoming incident creation payload and returns an error code or null.
+ */
+function validateBody(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return 'invalid_request_body';
+  }
+  if (typeof body.title !== 'string' || body.title.trim().length === 0) {
+    return 'invalid_title';
+  }
+  if (typeof body.severity !== 'string' || !VALID_SEVERITIES.has(body.severity)) {
+    return 'invalid_severity';
+  }
+  if (typeof body.serviceId !== 'string' || !UUID_RE.test(body.serviceId)) {
+    return 'invalid_service_id';
+  }
+  return null;
+}
 
-```text
-.
-├── db/
-│   └── schema.sql              # incidents table; add idempotency and paging tables
-├── scripts/
-│   └── resetDb.js              # recreates exercise database
-├── src/
-│   ├── app.js                  # Express route and error handler
-│   ├── auth.js                 # provides authenticated exercise tenant/user
-│   ├── db.js                   # PostgreSQL connection
-│   └── incidents.js            # broken handler to repair
-├── tests/
-│   └── idempotency.test.js     # 14 supplied contract tests
-├── docker-compose.yml          # local PostgreSQL on port 54329
-├── package.json
-└── package-lock.json
-```
+/**
+ * Handles duplicate-safe POST /incidents requests using a scoped PostgreSQL
+ * idempotency claim, incident write, and durable paging job in one transaction.
+ */
+async function createIncident(req, res) {
+  const rawKey = req.get('Idempotency-Key');
+  const key = typeof rawKey === 'string' ? rawKey.trim() : '';
+  if (!key) {
+    return res.status(400).json({ error: 'idempotency_key_required' });
+  }
+  if (key.length > 255) {
+    return res.status(400).json({ error: 'idempotency_key_too_long' });
+  }
 
-## Prerequisites
+  const tenantId = req.user && req.user.tenantId;
+  if (!tenantId || !UUID_RE.test(tenantId)) {
+    return res.status(401).json({ error: 'authentication_required' });
+  }
 
-- Git
-- Node.js 18 or newer
-- npm
-- Docker with Docker Compose
-- GitHub account
+  const bodyError = validateBody(req.body);
+  if (bodyError) {
+    return res.status(400).json({ error: bodyError });
+  }
 
-## Setup
+  const { title, severity, serviceId } = req.body;
+  const requestHash = hashRequest(req.body);
 
-1. Fork repository to your GitHub account.
-2. Clone your fork:
+  const outcome = await db.tx(async (t) => {
+    // Reclaim an expired key before attempting an atomic claim.
+    await t.none(
+      `DELETE FROM idempotency_keys
+       WHERE tenant_id = $1 AND operation = $2 AND key = $3 AND expires_at <= now()`,
+      [tenantId, OPERATION, key]
+    );
 
-```bash
-git clone https://github.com/<your-username>/idempotency-and-duplicate-safe-writes.git
-cd idempotency-and-duplicate-safe-writes
-git checkout -b idempotent-incidents
-```
+    const claimed = await t.oneOrNone(
+      `INSERT INTO idempotency_keys (tenant_id, operation, key, request_hash, state, expires_at)
+       VALUES ($1, $2, $3, $4, 'processing', now() + interval '24 hours')
+       ON CONFLICT (tenant_id, operation, key) DO NOTHING
+       RETURNING id`,
+      [tenantId, OPERATION, key, requestHash]
+    );
 
-3. Start PostgreSQL and install dependencies:
+    if (!claimed) {
+      const existing = await t.one(
+        `SELECT request_hash, state, response_status, response_body
+         FROM idempotency_keys
+         WHERE tenant_id = $1 AND operation = $2 AND key = $3`,
+        [tenantId, OPERATION, key]
+      );
 
-```bash
-docker compose up -d
-npm install
-```
+      if (existing.request_hash !== requestHash) {
+        return { status: 409, body: { error: 'idempotency_key_conflict' }, headers: {} };
+      }
 
-4. Reset database and run tests:
+      if (existing.state === 'completed') {
+        return {
+          status: existing.response_status,
+          body: existing.response_body,
+          headers: { 'Idempotent-Replayed': 'true' },
+        };
+      }
 
-```bash
-npm run db:reset
-npm test
-```
+      if (existing.state === 'processing') {
+        return { status: 409, body: { error: 'operation_in_progress' }, headers: {} };
+      }
 
-Starter tests fail until required schema and handler are implemented. This is expected.
+      if (existing.state === 'failed') {
+        return { status: 409, body: { error: 'prior_operation_failed' }, headers: {} };
+      }
 
-## What to Implement
+      return { status: 409, body: { error: 'idempotency_key_conflict' }, headers: {} };
+    }
 
-### Database
+    const incident = await t.one(
+      `INSERT INTO incidents (tenant_id, service_id, title, severity)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
+      [tenantId, serviceId, title, severity]
+    );
 
-Add:
+    await t.none(
+      `INSERT INTO paging_jobs (tenant_id, incident_id, service_id, severity, status)
+       VALUES ($1, $2, $3, $4, 'pending')`,
+      [tenantId, incident.id, serviceId, severity]
+    );
 
-- scoped idempotency record with key, request hash, state, replay metadata, and expiry;
-- unique ownership for authenticated tenant + operation + key;
-- durable paging-job table.
+    await t.none(
+      `UPDATE idempotency_keys
+       SET state = 'completed',
+           response_status = $2,
+           response_body = $3::jsonb,
+           updated_at = now()
+       WHERE id = $1`,
+      [claimed.id, 201, JSON.stringify(incident)]
+    );
 
-### Handler
+    return { status: 201, body: incident, headers: {} };
+  });
 
-Implement:
+  for (const [header, value] of Object.entries(outcome.headers)) {
+    res.set(header, value);
+  }
+  return res.status(outcome.status).json(outcome.body);
+}
 
-- required `Idempotency-Key` validation;
-- authenticated tenant scope;
-- canonical request hash;
-- atomic key claim before incident creation;
-- completed replay, changed-request conflict, and processing response;
-- one transaction for key, incident, paging job, and completed response.
-
-Do not call external queue/provider inside database transaction.
-
-### README Decisions
-
-Explain:
-
-1. why database uniqueness is needed;
-2. how request contents are canonicalized and compared;
-3. what 24-hour expiry means;
-4. why paging job is stored in same transaction;
-5. privacy and size risks of stored responses.
-
-## Design Decisions
-
-### 1. Why Database Uniqueness Is Needed
-
-Application-level checks (`SELECT` before `INSERT`) or in-memory maps fail under concurrency and across multiple server instances. Two simultaneous duplicate requests can both read "no existing key" and both insert an incident, causing duplicate writes and duplicate pages. Enforcing `UNIQUE (tenant_id, operation, key)` in PostgreSQL paired with `INSERT ... ON CONFLICT (tenant_id, operation, key) DO NOTHING` makes claiming the key atomic: exactly one transaction wins the claim while concurrent duplicates wait on the index lock until the winner commits (and then replay the completed response) or rolls back. Scoping the constraint to `(tenant_id, operation, key)` also isolates keys across authenticated tenants and endpoints.
-
-### 2. How Request Contents Are Canonicalized and Compared
-
-Before hashing, the JSON request body is recursively canonicalized by `canonicalize()` in `src/incidents.js`: object keys are sorted lexicographically at every nesting level, `undefined` properties are omitted, `Date` values are normalized to ISO strings, and array element order is preserved. The canonical JSON string is hashed with SHA-256 (`hashRequest()`). On replay, the incoming request's hash is compared against `idempotency_keys.request_hash`: if they differ, the server rejects the request with `409 idempotency_key_conflict` instead of silently replaying a mismatched operation, while semantically identical payloads with reordered JSON keys produce the same hash and replay safely.
-
-### 3. What 24-Hour Expiry Means
-
-Each newly claimed idempotency record sets `expires_at = now() + interval '24 hours'`. Within that 24-hour window, retries (including lost-response retries after network timeouts) replay the stored result rather than creating a new incident. Once `expires_at <= now()`, the key is considered expired: the handler deletes the stale record before claiming, allowing the key to be reused as a fresh operation and enabling bounded retention via periodic cleanup of expired rows rather than unbounded table growth. Clients must not assume a key deduplicates requests indefinitely beyond the 24-hour retention window.
-
-### 4. Why the Paging Job Is Stored in the Same Transaction
-
-Creating the `idempotency_keys` record, inserting the `incidents` row, inserting the `paging_jobs` outbox row, and updating `idempotency_keys` to `completed` all occur inside a single `db.tx(...)` transaction. If any step fails, PostgreSQL rolls back all writes so no orphaned incident exists without a paging job (and no paging job exists without an incident). External paging providers or queues are never called inside the database transaction, because slow or failing network calls would hold database locks open and risk split-brain state where an external page was sent before a transaction rolled back; instead, a background worker can asynchronously poll and dispatch committed `pending` rows from `paging_jobs`.
-
-### 5. Privacy and Size Risks of Stored Responses
-
-Persisting `response_body` in `idempotency_keys` duplicates response payloads for up to 24 hours:
-
-- **Privacy / PII exposure**: Any sensitive fields returned in the response (user emails, tokens, customer metadata, or internal payload details) remain persisted in `idempotency_keys` even if the underlying resource is later redacted or deleted. Responses stored for replay should exclude secrets/credentials and follow the same encryption, access-control, and retention/purge policies as primary tables.
-- **Storage & memory bloat**: Storing large or deeply nested JSON payloads per request inflates database disk usage, WAL volume, and buffer cache pressure. Keeping responses compact (returning resource identifiers/summaries rather than large blobs), capping stored payload sizes, and purging rows past `expires_at` prevents unbounded storage growth.
-
-## Test Coverage
-
-Supplied tests check:
-
-- missing key;
-- first request;
-- sequential replay;
-- replay response header;
-- changed payload conflict;
-- tenant isolation;
-- 20 concurrent duplicates;
-- exactly one incident and paging job;
-- lost response retry;
-- processing and failed states;
-- transaction rollback;
-- canonical hash;
-- stored scope and operation.
-
-Do not change tests.
-
-## Submit Pull Request
-
-```bash
-git add .
-git commit -m "Implement duplicate-safe incident creation"
-git push -u origin idempotent-incidents
-```
-
-Open pull request from `idempotent-incidents` into your fork's `main` branch. Include:
-
-- summary of approach;
-- design decisions;
-- passing test output.
-
-Submit pull-request URL, not repository homepage, branch, commit, or PDF link.
-
-## Troubleshooting
-
-**Docker port conflict:** stop process using port 54329 or change port consistently in Compose and `DATABASE_URL`.
-
-**Database connection failed:** wait until PostgreSQL is healthy, then run `npm run db:reset` again.
-
-**Tests say idempotency table is missing:** implement schema TODOs and rerun reset before tests.
-
-**Resetting production data:** never point `DATABASE_URL` at shared or production database. Reset script is destructive.
+module.exports = { createIncident, hashRequest, canonicalize };
