@@ -9,5 +9,34 @@ CREATE TABLE incidents (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- TODO: add idempotency_keys table
--- TODO: add paging_jobs table
+CREATE TABLE idempotency_keys (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id       UUID NOT NULL,
+  operation       TEXT NOT NULL,
+  key             TEXT NOT NULL,
+  request_hash    TEXT NOT NULL,
+  state           TEXT NOT NULL CHECK (state IN ('processing', 'completed', 'failed')),
+  response_status INTEGER,
+  response_body   JSONB,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at      TIMESTAMPTZ NOT NULL,
+  CONSTRAINT idempotency_keys_scope_unique UNIQUE (tenant_id, operation, key)
+);
+
+CREATE INDEX idx_idempotency_keys_expires_at ON idempotency_keys (expires_at);
+
+CREATE TABLE paging_jobs (
+  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id   UUID NOT NULL,
+  incident_id UUID NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+  service_id  UUID NOT NULL,
+  severity    TEXT NOT NULL CHECK (severity IN ('P1','P2','P3','P4')),
+  status      TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'dispatched', 'completed', 'failed')),
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT paging_jobs_incident_unique UNIQUE (incident_id)
+);
+
+CREATE INDEX idx_paging_jobs_status_created ON paging_jobs (status, created_at);

@@ -94,6 +94,31 @@ Explain:
 4. why paging job is stored in same transaction;
 5. privacy and size risks of stored responses.
 
+## Design Decisions
+
+### 1. Why Database Uniqueness Is Needed
+
+Application-level checks (`SELECT` before `INSERT`) or in-memory maps fail under concurrency and across multiple server instances. Two simultaneous duplicate requests can both read "no existing key" and both insert an incident, causing duplicate writes and duplicate pages. Enforcing `UNIQUE (tenant_id, operation, key)` in PostgreSQL paired with `INSERT ... ON CONFLICT (tenant_id, operation, key) DO NOTHING` makes claiming the key atomic: exactly one transaction wins the claim while concurrent duplicates wait on the index lock until the winner commits (and then replay the completed response) or rolls back. Scoping the constraint to `(tenant_id, operation, key)` also isolates keys across authenticated tenants and endpoints.
+
+### 2. How Request Contents Are Canonicalized and Compared
+
+Before hashing, the JSON request body is recursively canonicalized by `canonicalize()` in `src/incidents.js`: object keys are sorted lexicographically at every nesting level, `undefined` properties are omitted, `Date` values are normalized to ISO strings, and array element order is preserved. The canonical JSON string is hashed with SHA-256 (`hashRequest()`). On replay, the incoming request's hash is compared against `idempotency_keys.request_hash`: if they differ, the server rejects the request with `409 idempotency_key_conflict` instead of silently replaying a mismatched operation, while semantically identical payloads with reordered JSON keys produce the same hash and replay safely.
+
+### 3. What 24-Hour Expiry Means
+
+Each newly claimed idempotency record sets `expires_at = now() + interval '24 hours'`. Within that 24-hour window, retries (including lost-response retries after network timeouts) replay the stored result rather than creating a new incident. Once `expires_at <= now()`, the key is considered expired: the handler deletes the stale record before claiming, allowing the key to be reused as a fresh operation and enabling bounded retention via periodic cleanup of expired rows rather than unbounded table growth. Clients must not assume a key deduplicates requests indefinitely beyond the 24-hour retention window.
+
+### 4. Why the Paging Job Is Stored in the Same Transaction
+
+Creating the `idempotency_keys` record, inserting the `incidents` row, inserting the `paging_jobs` outbox row, and updating `idempotency_keys` to `completed` all occur inside a single `db.tx(...)` transaction. If any step fails, PostgreSQL rolls back all writes so no orphaned incident exists without a paging job (and no paging job exists without an incident). External paging providers or queues are never called inside the database transaction, because slow or failing network calls would hold database locks open and risk split-brain state where an external page was sent before a transaction rolled back; instead, a background worker can asynchronously poll and dispatch committed `pending` rows from `paging_jobs`.
+
+### 5. Privacy and Size Risks of Stored Responses
+
+Persisting `response_body` in `idempotency_keys` duplicates response payloads for up to 24 hours:
+
+- **Privacy / PII exposure**: Any sensitive fields returned in the response (user emails, tokens, customer metadata, or internal payload details) remain persisted in `idempotency_keys` even if the underlying resource is later redacted or deleted. Responses stored for replay should exclude secrets/credentials and follow the same encryption, access-control, and retention/purge policies as primary tables.
+- **Storage & memory bloat**: Storing large or deeply nested JSON payloads per request inflates database disk usage, WAL volume, and buffer cache pressure. Keeping responses compact (returning resource identifiers/summaries rather than large blobs), capping stored payload sizes, and purging rows past `expires_at` prevents unbounded storage growth.
+
 ## Test Coverage
 
 Supplied tests check:
